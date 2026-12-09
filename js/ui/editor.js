@@ -482,7 +482,7 @@ export async function startEditor(root, store, nav) {
       h('div', { class: 'muted', style: { marginTop: '6px' } }, `画像は編集モードでだけ表示され、表示モードには出ません。縦横比は固定です。軽くするため、遠くから見ているときは表示せず、画面に画像が20枚くらい入るまで拡大すると表示します。${overlays.items.length ? `（全部で ${overlays.items.length.toLocaleString('ja-JP')} 枚）` : ''}`),
       h('div', { class: 'hint', style: { marginTop: '8px' } },
         h('div', {}, h('b', {}, 'JourneyMap のタイル画像'), 'は、ファイル名（例：0,0.png・-1,0.png）から自動で正しい座標に置きます。まとめて選ぶか、地図にドラッグ＆ドロップしてください。'),
-        h('div', {}, '同じタイルをもう一度アップロードすると、新しい画像に置き換わります。')),
+        h('div', {}, '同じ座標のタイルは、元ファイルの更新日時が新しい場合だけ置き換えます。更新日時が未記録のタイルは、前回のアップロード日時を基準にします。')),
       list];
     const s = overlays.selected;
     if (s) {
@@ -526,70 +526,104 @@ export async function startEditor(root, store, nav) {
     const m = String(name || '').replace(/\.[a-z0-9]+$/i, '').match(/^\s*(-?\d+)\s*,\s*(-?\d+)\s*(?:\(\d+\))?\s*$/);
     return m ? { tx: +m[1], tz: +m[2] } : null;
   }
-  /** 画像レイヤーを追加（1枚）。at を渡すとその地点を中心に置く（ドラッグ＆ドロップ） */
-  async function uploadImage(f, at = null) { return uploadImages([f], at); }
-  /**
-   * 画像をまとめて追加。JourneyMap のタイル（ファイル名「X,Z」）は自動で正しい座標に置く。
-   * 同じタイルがすでにあれば新しい画像に置き換える
-   */
-  async function uploadImages(files, at = null) {
+  // 一括アップロード中に別のドロップや共同編集の再読込が割り込まないようにする。
+  let overlayQueue = Promise.resolve();
+  function queueOverlayWork(work) {
+    const next = overlayQueue.then(work);
+    overlayQueue = next.catch((error) => console.error(error));
+    return next;
+  }
+  let refreshQueued = false;
+  function refreshOverlays() {
+    if (refreshQueued) return overlayQueue;
+    refreshQueued = true;
+    return queueOverlayWork(async () => {
+      refreshQueued = false;
+      overlays.set(await store.listOverlays());
+    });
+  }
+  function uploadImages(files, at = null) {
+    return queueOverlayWork(() => placeImages(files, at)).catch(() => toast('画像のアップロードに失敗しました'));
+  }
+  async function placeImages(files, at) {
     files = [...files].filter((f) => f.type.startsWith('image/'));
     if (!files.length) return;
     const placed = [];
-    let tiles = 0, replaced = 0, failed = 0;
-    let pending = [];   // まだ地図に反映していない分（何百枚でも重くならないよう、まとめて反映）
-    const flush = () => { if (pending.length) { overlays.set([...overlays.items, ...pending]); pending = []; } };
+    let tiles = 0, replaced = 0, skipped = 0, failed = 0;
+    const byTile = new Map();
+    for (const item of overlays.items) {
+      const tile = parseTile(item.name);
+      if (tile) byTile.set(`${tile.tx},${tile.tz}`, item);
+    }
+    const pending = new Map();   // 何百枚でも重くならないよう、まとめて反映
+    const flush = () => {
+      if (!pending.size) return;
+      overlays.set([...overlays.items.filter((o) => !pending.has(o.id)), ...pending.values()]);
+      pending.clear();
+    };
+    let nextOrd = (overlays.items.at(-1)?.ord ?? 0) + 1;
     let c = at || [view.x, view.z];
     for (let i = 0; i < files.length; i++) {
       const f = files[i];
       toast(files.length > 1 ? `画像をアップロード中… ${i + 1}/${files.length}` : '画像を読み込み中…', 0);
       try {
         const url = URL.createObjectURL(f);
-        const img = await new Promise((res, rej) => { const im = new Image(); im.onload = () => res(im); im.onerror = rej; im.src = url; });
-        URL.revokeObjectURL(url);
+        const img = await new Promise((res, rej) => { const im = new Image(); im.onload = () => res(im); im.onerror = rej; im.src = url; })
+          .finally(() => URL.revokeObjectURL(url));
         const ar = img.naturalHeight / img.naturalWidth;
         const tile = parseTile(f.name);
-        let meta;
+        const layerSettings = { opacity: 0.5, visible: true, ord: nextOrd };
+        let row;
         if (tile) {
           // タイル：左上が (X×512, Z×512)、幅 512m（画像の解像度に関係なく 1タイル = 512 ブロック）
-          meta = { name: `${tile.tx},${tile.tz}`, x: tile.tx * TILE, z: tile.tz * TILE, w: TILE, ar };
-          const same = (o) => { const t = parseTile(o.name); return t?.tx === tile.tx && t?.tz === tile.tz; };
-          const old = overlays.items.find(same) || pending.find(same);
-          if (old) {
-            await store.deleteOverlay(old.id);
-            pending = pending.filter((o) => o.id !== old.id);
-            if (overlays.items.includes(old)) overlays.set(overlays.items.filter((o) => o.id !== old.id));
-            replaced++;
+          const name = `${tile.tx},${tile.tz}`;
+          const meta = { ...layerSettings, name, x: tile.tx * TILE, z: tile.tz * TILE, w: TILE, ar };
+          const existing = byTile.get(name);
+          const result = await store.saveOverlayTile(f, meta, existing);
+          row = result.row;
+          byTile.set(name, row);
+          if (existing && existing.id !== row.id) {
+            pending.delete(existing.id);
+            if (overlays.selectedId === existing.id) overlays.selectedId = row.id;
+            overlays.set(overlays.items.filter((item) => item.id !== existing.id));
           }
+          if (result.status === 'skipped') {
+            if (existing?.path !== row.path) pending.set(row.id, row);
+            skipped++;
+            continue;
+          }
+          if (result.status === 'replaced') replaced++;
           tiles++;
         } else {
           const w = img.naturalWidth;
-          meta = { name: f.name, x: Math.round(c[0] - w / 2), z: Math.round(c[1] - (w * ar) / 2), w, ar };
+          const x = Math.round(c[0] - w / 2), z = Math.round(c[1] - (w * ar) / 2);
+          row = await store.addOverlay(f, { ...layerSettings, name: f.name, x, z, w, ar });
           c = [c[0] + 40, c[1] + 40];
         }
-        Object.assign(meta, { opacity: 0.5, visible: true, ord: ((pending.at(-1) || overlays.items.at(-1))?.ord ?? 0) + 1 });
-        const row = await store.addOverlay(f, meta);
-        pending.push(row);
+        nextOrd = Math.max(nextOrd, row.ord + 1);
+        pending.set(row.id, row);
         placed.push(row);
-        if (pending.length >= 25) flush();
+        if (pending.size >= 25) flush();
       } catch (e) { console.error(e); failed++; }
     }
     flush();
     hideToast();
-    if (!placed.length) { toast('画像のアップロードに失敗しました'); return; }
-    overlays.selectedId = placed[placed.length - 1].id;
-    if (st.tool !== 'image') setTool('image');
-    renderOpts();
-    // 追加した画像がすべて見えるように
-    const x0 = Math.min(...placed.map((o) => o.x)), z0 = Math.min(...placed.map((o) => o.z));
-    const x1 = Math.max(...placed.map((o) => o.x + o.w)), z1 = Math.max(...placed.map((o) => o.z + o.w * o.ar));
-    // ただし画像は拡大しないと表示されないので、表示される縮尺までは寄せる
-    const last = placed[placed.length - 1];
-    const minScale = Math.sqrt((view.w * view.h) / (18 * last.w * last.w * last.ar));
-    view.setView((x0 + x1) / 2, (z0 + z1) / 2, Math.max(Math.min(view.w / (x1 - x0), view.h / (z1 - z0)) * 0.85, minScale));
+    if (placed.length) {
+      const last = placed[placed.length - 1];
+      overlays.selectedId = last.id;
+      if (st.tool !== 'image') setTool('image');
+      renderOpts();
+      // 追加した画像がすべて見えるよう、画像が表示される縮尺まで寄せる。
+      const x0 = Math.min(...placed.map((o) => o.x)), z0 = Math.min(...placed.map((o) => o.z));
+      const x1 = Math.max(...placed.map((o) => o.x + o.w)), z1 = Math.max(...placed.map((o) => o.z + o.w * o.ar));
+      const minScale = Math.sqrt((view.w * view.h) / (18 * last.w * last.w * last.ar));
+      view.setView((x0 + x1) / 2, (z0 + z1) / 2, Math.max(Math.min(view.w / (x1 - x0), view.h / (z1 - z0)) * 0.85, minScale));
+    }
     const msg = [];
-    if (tiles) msg.push(`JourneyMap のタイル ${tiles} 枚を座標どおりに配置しました${replaced ? `（${replaced} 枚は置き換え）` : ''}`);
+    if (tiles > replaced) msg.push(`JourneyMap のタイル ${tiles - replaced} 枚を座標どおりに配置しました`);
+    if (replaced) msg.push(`タイル ${replaced} 枚を新しい画像に置き換えました`);
     if (placed.length - tiles > 0) msg.push(`画像 ${placed.length - tiles} 枚を配置しました（1px = 1ブロック）。位置は数値かドラッグで合わせてください`);
+    if (skipped) msg.push(`更新日時が同じか古い ${skipped} 枚は既存のタイルを残しました`);
     if (failed) msg.push(`${failed} 枚は失敗しました`);
     toast(msg.join('。'), 4500);
   }
@@ -657,8 +691,10 @@ export async function startEditor(root, store, nav) {
   setTool('hand');
   session.onStatus('busy', '地形を読み込み中…');
   try {
-    await session.load((n) => session.onStatus('busy', `地形を読み込み中… ${n.toLocaleString()} チャンク`));
-    overlays.set(await store.listOverlays());
+    await Promise.all([
+      session.load((n) => session.onStatus('busy', `地形を読み込み中… ${n.toLocaleString()} チャンク`)),
+      refreshOverlays(),
+    ]);
     session.onStatus('saved');
   } catch (e) {
     console.error(e); session.onStatus('error', '読み込みに失敗しました');
@@ -673,7 +709,7 @@ export async function startEditor(root, store, nav) {
     onOp: (op) => session.applyRemote(op),
     onReload: (list) => session.reload(list),
     onResync: () => session.resync(),
-    onOverlays: async () => overlays.set(await store.listOverlays()),
+    onOverlays: refreshOverlays,
     onPresence: (from, s) => {
       others.set(from, { ...s, t: performance.now() });
       view.requestDraw();
