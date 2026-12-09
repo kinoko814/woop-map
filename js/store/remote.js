@@ -4,6 +4,16 @@
 import { SUPABASE_URL, SUPABASE_ANON_KEY } from '../config.js';
 
 let sbModule = null;
+// 同じマップ・座標への初回アップロードも、DB の主キーで競合を検出する。
+async function tileOverlayId(mapId, name) {
+  const key = new TextEncoder().encode(`${mapId}/${name}`);
+  const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', key));
+  hash[6] = (hash[6] & 0x0f) | 0x80;
+  hash[8] = (hash[8] & 0x3f) | 0x80;
+  const hex = Array.from(hash.subarray(0, 16), (b) => b.toString(16).padStart(2, '0')).join('');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
 async function lib() {
   if (!sbModule) sbModule = await import('https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/+esm');
   return sbModule;
@@ -260,6 +270,76 @@ export class RemoteStore {
     const { error } = await this.sb.from('overlays').insert(row);
     if (error) throw error;
     return this._withUrl(row);
+  }
+  async _tileModifiedAt(row) {
+    // 元ファイルの更新日時をオブジェクト名に保存する（既存の DB でも使える）。
+    const stamp = row.path.match(/\.mtime-(-?\d+)\.[^/.]+$/);
+    if (stamp && Number.isSafeInteger(Number(stamp[1]))) return Number(stamp[1]);
+
+    // 旧形式は元日時が不明。アップロード日時を超えるファイルだけを採用する。
+    const created = Date.parse(row.created_at);
+    if (Number.isFinite(created)) return created;
+    const slash = row.path.lastIndexOf('/');
+    const name = row.path.slice(slash + 1);
+    const { data, error } = await this.sb.storage.from('overlays').list(row.path.slice(0, slash), { search: name });
+    if (error) throw error;
+    const uploaded = Date.parse(data?.find((item) => item.name === name)?.created_at);
+    if (!Number.isFinite(uploaded)) throw new Error('既存タイルのアップロード日時を確認できません');
+    return uploaded;
+  }
+  async saveOverlayTile(file, meta, existing) {
+    const modified = file.lastModified;
+    if (!Number.isSafeInteger(modified)) throw new Error('画像の更新日時を確認できません');
+    const table = () => this.sb.from('overlays');
+    const findRow = async (column, value) => {
+      const { data, error } = await table().select('*').eq('map_id', this.mapId).eq(column, value).limit(1).maybeSingle();
+      if (error) throw error;
+      return data;
+    };
+    const bucket = this.sb.storage.from('overlays');
+    const discard = async (path) => {
+      // この時点で画像はレイヤーから参照されていない。片付けの失敗は差し替え結果に影響しない。
+      try {
+        const { error } = await bucket.remove([path]);
+        if (error) console.warn('背景画像の片付けに失敗しました', error);
+      } catch (e) { console.warn('背景画像の片付けに失敗しました', e); }
+      this.urlCache.delete(path);
+    };
+
+    // 共同編集者が削除・再作成した場合も、現在保存されている画像を基準にする。
+    let old = existing && await findRow('id', existing.id);
+    if (!old) old = await findRow('name', meta.name);
+    let path;
+    for (let attempt = 0; attempt < 5; attempt++) {
+      if (old && modified <= await this._tileModifiedAt(old)) {
+        if (path) await discard(path);
+        return { status: 'skipped', row: await this._withUrl(old) };
+      }
+      if (!path) {
+        const ext = file.name.match(/\.([a-z0-9]+)$/i)?.[1].toLowerCase() || 'png';
+        path = `${this.mapId}/${crypto.randomUUID()}.mtime-${modified}.${ext}`;
+        const { error } = await bucket.upload(path, file, { contentType: file.type });
+        if (error) throw error;
+      }
+      const id = old?.id || await tileOverlayId(this.mapId, meta.name);
+      const write = old
+        ? table().update({ path, ar: meta.ar }).eq('map_id', this.mapId).eq('id', id).eq('path', old.path)
+        : table().insert({ ...meta, id, map_id: this.mapId, path });
+      const { data, error } = await write.select('*').maybeSingle();
+      if (error && (old || error.code !== '23505')) {
+        // 入力・制約・権限エラーなら書き込み前に拒否された。通信結果が不明なときはファイルを残す。
+        if (/^(22|23|42)/.test(error.code || '')) await discard(path);
+        throw error;
+      }
+      if (data) {
+        if (old) await discard(old.path);
+        return { status: old ? 'replaced' : 'added', row: await this._withUrl(data) };
+      }
+      // 先に他の編集者が保存または削除した。現在の画像と更新日時を比較し直す。
+      old = await findRow('id', id) || await findRow('name', meta.name);
+    }
+    await discard(path);
+    throw new Error('タイルへの変更が続いています。もう一度お試しください');
   }
   async updateOverlay(id, patch) {
     const { error } = await this.sb.from('overlays').update(patch).eq('id', id);
